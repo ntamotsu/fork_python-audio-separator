@@ -16,6 +16,19 @@ from einops import rearrange, pack, unpack, reduce, repeat
 
 from librosa import filters
 
+from audio_separator.separator.uvr_lib_v5.device_utils import should_fallback_to_cpu_for_complex_ops
+from .rotary import rotate_queries_or_keys as _rotate_queries_or_keys
+
+
+
+def _is_dml_device(device) -> bool:
+    """torch-directml devices use torch's out-of-tree backend slot (privateuseone).
+
+    Module-level so tests can patch it to exercise the DML CPU-hop branches
+    on CPU-only machines.
+    """
+    return device.type == "privateuseone"
+
 
 def exists(val):
     return val is not None
@@ -47,7 +60,11 @@ class RMSNorm(Module):
 
     def forward(self, x):
         x = x.to(self.gamma.device)
-        return F.normalize(x, dim=-1) * self.scale * self.gamma
+        if x.dtype in (torch.float16, torch.bfloat16):
+            normalized = F.normalize(x.float(), dim=-1).to(x.dtype)
+        else:
+            normalized = F.normalize(x, dim=-1)
+        return normalized * self.scale * self.gamma
 
 
 class FeedForward(Module):
@@ -84,8 +101,8 @@ class Attention(Module):
         q, k, v = rearrange(self.to_qkv(x), "b n (qkv h d) -> qkv b h n d", qkv=3, h=self.heads)
 
         if exists(self.rotary_embed):
-            q = self.rotary_embed.rotate_queries_or_keys(q)
-            k = self.rotary_embed.rotate_queries_or_keys(k)
+            q = _rotate_queries_or_keys(self.rotary_embed, q)
+            k = _rotate_queries_or_keys(self.rotary_embed, k)
 
         out = self.attend(q, k, v)
 
@@ -206,6 +223,13 @@ class MelBandRoformer(Module):
         attn_dropout=0.1,
         ff_dropout=0.1,
         flash_attn=True,
+        # New parameters for updated implementation
+        mlp_expansion_factor=4,
+        sage_attention=False,
+        zero_dc=True,
+        use_torch_checkpoint=False,
+        skip_connection=False,
+        # Original parameters continue
         dim_freqs_in=1025,
         sample_rate=44100,
         stft_n_fft=2048,
@@ -226,10 +250,29 @@ class MelBandRoformer(Module):
         self.stereo = stereo
         self.audio_channels = 2 if stereo else 1
         self.num_stems = num_stems
+        
+        # Store new parameters as instance variables
+        self.mlp_expansion_factor = mlp_expansion_factor
+        self.sage_attention = sage_attention
+        self.zero_dc = zero_dc
+        self.use_torch_checkpoint = use_torch_checkpoint
+        self.skip_connection = skip_connection
 
         self.layers = ModuleList([])
 
-        transformer_kwargs = dict(dim=dim, heads=heads, dim_head=dim_head, attn_dropout=attn_dropout, ff_dropout=ff_dropout, flash_attn=flash_attn)
+        # Add parameters to transformer kwargs (excluding sage_attention for now)
+        transformer_kwargs = dict(
+            dim=dim, 
+            heads=heads, 
+            dim_head=dim_head, 
+            attn_dropout=attn_dropout, 
+            ff_dropout=ff_dropout, 
+            flash_attn=flash_attn
+        )
+        
+        # Print sage attention status if enabled (as per research findings)
+        if sage_attention:
+            print("Use Sage Attention")
 
         time_rotary_embed = RotaryEmbedding(dim=dim_head)
         freq_rotary_embed = RotaryEmbedding(dim=dim_head)
@@ -312,7 +355,14 @@ class MelBandRoformer(Module):
         """
 
         original_device = raw_audio.device
-        x_is_mps = True if original_device.type == "mps" else False
+        # Use the legacy CPU hop unless the current MPS runtime supports every required complex operation.
+        x_is_mps = original_device.type == "mps" and should_fallback_to_cpu_for_complex_ops(original_device)
+        # torch-directml (privateuseone) has no complex tensor support, so all
+        # complex ops (stft, view_as_complex, scatter over complex, complex
+        # multiply, istft) hop to CPU; the transformer stack — the heavy
+        # compute — stays on the DML device. Gated so cuda/mps/cpu behavior
+        # is unchanged. (Issue #292)
+        x_is_dml = _is_dml_device(original_device)
 
         if x_is_mps:
             raw_audio = raw_audio.cpu()
@@ -334,8 +384,12 @@ class MelBandRoformer(Module):
 
         stft_window = self.stft_window_fn().to(device)
 
-        stft_repr = torch.stft(raw_audio, **self.stft_kwargs, window=stft_window, return_complex=True)
-        stft_repr = torch.view_as_real(stft_repr)
+        if x_is_dml:
+            stft_repr = torch.stft(raw_audio.cpu(), **self.stft_kwargs, window=stft_window.cpu(), return_complex=True)
+            stft_repr = torch.view_as_real(stft_repr).to(device)
+        else:
+            stft_repr = torch.stft(raw_audio, **self.stft_kwargs, window=stft_window, return_complex=True)
+            stft_repr = torch.view_as_real(stft_repr)
 
         stft_repr = unpack_one(stft_repr, batch_audio_channel_packed_shape, "* f t c")
         stft_repr = rearrange(stft_repr, "b s f t c -> b (f s) t c")  # merge stereo / mono into the frequency, with frequency leading dimension, for band splitting
@@ -345,6 +399,9 @@ class MelBandRoformer(Module):
         x = stft_repr[batch_arange, self.freq_indices.cpu()] if x_is_mps else stft_repr[batch_arange, self.freq_indices]
 
         x = rearrange(x, "b f t c -> b t (f c)")
+        band_split_dtype = next(self.band_split.parameters()).dtype
+        if x.dtype != band_split_dtype:
+            x = x.to(band_split_dtype)
 
         x = self.band_split(x)
 
@@ -368,14 +425,22 @@ class MelBandRoformer(Module):
         if x_is_mps:
             masks = masks.cpu()
 
+        # Everything from view_as_complex through istft is complex-dtype work;
+        # DML tensors must hop to CPU for it.
+        if x_is_dml:
+            stft_repr = stft_repr.cpu()
+            masks = masks.cpu()
+
         stft_repr = rearrange(stft_repr, "b f t c -> b 1 f t c")
 
+        if masks.dtype != stft_repr.dtype:
+            masks = masks.to(stft_repr.dtype)
         stft_repr = torch.view_as_complex(stft_repr)
         masks = torch.view_as_complex(masks)
 
         masks = masks.type(stft_repr.dtype)
 
-        if x_is_mps:
+        if x_is_mps or x_is_dml:
             scatter_indices = repeat(self.freq_indices.cpu(), "f -> b n f t", b=batch, n=self.num_stems, t=stft_repr.shape[-1])
         else:
             scatter_indices = repeat(self.freq_indices, "f -> b n f t", b=batch, n=self.num_stems, t=stft_repr.shape[-1])
@@ -384,12 +449,15 @@ class MelBandRoformer(Module):
         masks_summed = (
             torch.zeros_like(stft_repr_expanded_stems.cpu() if x_is_mps else stft_repr_expanded_stems)
             .scatter_add_(2, scatter_indices.cpu() if x_is_mps else scatter_indices, masks.cpu() if x_is_mps else masks)
-            .to(device)
         )
+        if not x_is_dml:
+            # complex tensors cannot live on a DML device; keep them on CPU
+            # until after the istft
+            masks_summed = masks_summed.to(device)
 
         denom = repeat(self.num_bands_per_freq, "f -> (f r) 1", r=channels)
 
-        if x_is_mps:
+        if x_is_mps or x_is_dml:
             denom = denom.cpu()
 
         masks_averaged = masks_summed / denom.clamp(min=1e-8)
@@ -398,7 +466,10 @@ class MelBandRoformer(Module):
 
         stft_repr = rearrange(stft_repr, "b n (f s) t -> (b n s) f t", s=self.audio_channels)
 
-        recon_audio = torch.istft(stft_repr.cpu() if x_is_mps else stft_repr, **self.stft_kwargs, window=stft_window.cpu() if x_is_mps else stft_window, return_complex=False, length=istft_length)
+        recon_audio = torch.istft(stft_repr.cpu() if x_is_mps else stft_repr, **self.stft_kwargs, window=stft_window.cpu() if (x_is_mps or x_is_dml) else stft_window, return_complex=False, length=istft_length)
+
+        if x_is_dml:
+            recon_audio = recon_audio.to(original_device)
 
         recon_audio = rearrange(recon_audio, "(b n s) t -> b n s t", b=batch, s=self.audio_channels, n=self.num_stems)
 

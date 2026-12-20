@@ -2,13 +2,17 @@
 
 from logging import Logger
 import os
+import re
 import gc
 import numpy as np
 import librosa
 import torch
 from pydub import AudioSegment
 import soundfile as sf
+from audio_separator.separator.audio_io import atomic_output_path, validate_audio_source
+from audio_separator.separator.exceptions import AudioExportError, InvalidAudioDataError
 from audio_separator.separator.uvr_lib_v5 import spec_utils
+from audio_separator.separator.execution_policy import FP32, resolve_execution_policy
 
 
 class CommonSeparator:
@@ -60,6 +64,7 @@ class CommonSeparator:
 
         # Inferencing device / acceleration config
         self.torch_device = config.get("torch_device")
+        self.requested_torch_device = self.torch_device
         self.torch_device_cpu = config.get("torch_device_cpu")
         self.torch_device_mps = config.get("torch_device_mps")
         self.onnx_execution_provider = config.get("onnx_execution_provider")
@@ -82,18 +87,47 @@ class CommonSeparator:
         self.invert_using_spec = config.get("invert_using_spec")
         self.sample_rate = config.get("sample_rate")
         self.use_soundfile = config.get("use_soundfile")
+        self.use_autocast = config.get("use_autocast", False)
+        self.use_native_fp16 = config.get("use_native_fp16", False)
+        self.use_torch_compile = config.get("use_torch_compile", False)
+        self.uses_pytorch_inference = True
+        self.is_native_fp16 = False
+        self.effective_precision = FP32
+        self.effective_torch_compile = False
+        self._should_torch_compile = False
+        self._execution_policy_resolved = False
+        
+        # Roformer-specific loading support
+        self.roformer_loader = None
+        self.is_roformer_model = self._detect_roformer_model()
+        if self.is_roformer_model:
+            self._initialize_roformer_loader()
 
         # Model specific properties
 
         # Check if model_data has a "training" key with "instruments" list
         self.primary_stem_name = None
         self.secondary_stem_name = None
+        
+        # Audio bit depth tracking for preserving input quality
+        self.input_bit_depth = None
+        self.input_subtype = None
 
         if "training" in self.model_data and "instruments" in self.model_data["training"]:
             instruments = self.model_data["training"]["instruments"]
             if instruments:
-                self.primary_stem_name = instruments[0]
-                self.secondary_stem_name = instruments[1] if len(instruments) > 1 else self.secondary_stem(self.primary_stem_name)
+                target_instrument = self.model_data["training"].get("target_instrument")
+
+                # When target_instrument is set and doesn't match instruments[0],
+                # the model's prediction would be labeled with the wrong stem name.
+                # Swap so primary_stem_name always matches the model's actual target output.
+                if target_instrument and len(instruments) >= 2 and instruments[0] != target_instrument and instruments[1] == target_instrument:
+                    self.logger.debug(f"Swapping stem names: target_instrument '{target_instrument}' doesn't match instruments[0] '{instruments[0]}'")
+                    self.primary_stem_name = instruments[1]
+                    self.secondary_stem_name = instruments[0]
+                else:
+                    self.primary_stem_name = instruments[0]
+                    self.secondary_stem_name = instruments[1] if len(instruments) > 1 else self.secondary_stem(self.primary_stem_name)
 
         if self.primary_stem_name is None:
             self.primary_stem_name = self.model_data.get("primary_stem", "Vocals")
@@ -124,6 +158,24 @@ class CommonSeparator:
 
         self.cached_sources_map = {}
 
+    def resolve_execution_policy(self, model_family):
+        """Resolve the requested precision and compilation settings for this model."""
+        policy = resolve_execution_policy(
+            device=self.torch_device,
+            requested_device=self.requested_torch_device,
+            model_family=model_family,
+            use_autocast=self.use_autocast,
+            use_native_fp16=self.use_native_fp16,
+            use_torch_compile=self.use_torch_compile,
+            uses_pytorch_inference=getattr(self, "uses_pytorch_inference", True),
+            logger=self.logger,
+        )
+        self.effective_precision = policy.precision
+        self.effective_torch_compile = False
+        self._should_torch_compile = policy.use_torch_compile
+        self._execution_policy_resolved = True
+        return policy
+
     def secondary_stem(self, primary_stem: str):
         """Determines secondary stem name based on the primary stem name."""
         primary_stem = primary_stem if primary_stem else self.NO_STEM
@@ -149,6 +201,17 @@ class CommonSeparator:
         self.write_audio(stem_path, source)
 
         return {stem_name: source}
+
+    def _prepare_numpy_stem(self, source):
+        """Validate and normalize a sample-major stem, returning an owned array."""
+        source = validate_audio_source(source)
+        if source.size == 0 or not np.isfinite(source).all():
+            raise InvalidAudioDataError("Stem contains empty or non-finite audio")
+        # np.array copies, so callers own the result; float32 keeps one dtype across architectures.
+        return np.array(
+            spec_utils.normalize(wave=source, max_peak=self.normalization_threshold, min_peak=self.amplification_threshold),
+            dtype=np.float32,
+        )
 
     def cached_sources_clear(self):
         """
@@ -204,22 +267,54 @@ class CommonSeparator:
         # Check if the input is a file path (string) and needs to be loaded
         if not isinstance(mix, np.ndarray):
             self.logger.debug(f"Loading audio from file: {mix}")
+            
+            # Get audio file info to capture bit depth before loading
+            try:
+                audio_info = sf.info(mix)
+                self.input_subtype = audio_info.subtype
+                self.logger.info(f"Input audio subtype: {self.input_subtype}")
+                
+                # Map subtype to bit depth
+                if 'PCM_16' in self.input_subtype or self.input_subtype == 'PCM_S8':
+                    self.input_bit_depth = 16
+                elif 'PCM_24' in self.input_subtype:
+                    self.input_bit_depth = 24
+                elif 'PCM_32' in self.input_subtype or 'FLOAT' in self.input_subtype or 'DOUBLE' in self.input_subtype:
+                    self.input_bit_depth = 32
+                else:
+                    # Default to 16-bit for unknown formats
+                    self.input_bit_depth = 16
+                    self.logger.warning(f"Unknown audio subtype {self.input_subtype}, defaulting to 16-bit output")
+                
+                self.logger.info(f"Detected input bit depth: {self.input_bit_depth}-bit")
+            except Exception as e:
+                self.logger.warning(f"Could not read audio file info, defaulting to 16-bit output: {e}")
+                self.input_bit_depth = 16
+                self.input_subtype = 'PCM_16'
+            
             mix, sr = librosa.load(mix, mono=False, sr=self.sample_rate)
             self.logger.debug(f"Audio loaded. Sample rate: {sr}, Audio shape: {mix.shape}")
         else:
             # Transpose the mix if it's already an ndarray (expected shape: [channels, samples])
             self.logger.debug("Transposing the provided mix array.")
+            # Default to 16-bit if numpy array provided directly
+            if self.input_bit_depth is None:
+                self.input_bit_depth = 16
+                self.input_subtype = 'PCM_16'
             mix = mix.T
             self.logger.debug(f"Transposed mix shape: {mix.shape}")
 
-        # If the original input was a filepath, check if the loaded mix is empty
-        if isinstance(audio_path, str):
-            if not np.any(mix):
-                error_msg = f"Audio file {audio_path} is empty or not valid"
-                self.logger.error(error_msg)
-                raise ValueError(error_msg)
-            else:
-                self.logger.debug("Audio file is valid and contains data.")
+        source_description = "Audio array" if isinstance(audio_path, np.ndarray) else f"Audio file {audio_path}"
+        if mix.size == 0:
+            error_msg = f"{source_description} contains no audio frames"
+            self.logger.error(error_msg)
+            raise InvalidAudioDataError(error_msg)
+        elif not np.isfinite(mix).all():
+            error_msg = f"{source_description} contains non-finite samples"
+            self.logger.error(error_msg)
+            raise InvalidAudioDataError(error_msg)
+        else:
+            self.logger.debug("Audio input is valid and contains audio frames.")
 
         # Ensure the mix is in stereo format
         if mix.ndim == 1:
@@ -239,7 +334,7 @@ class CommonSeparator:
         https://github.com/jiaaro/pydub/issues/135
         """
         # Get the duration of the input audio file
-        duration_seconds = librosa.get_duration(filename=self.audio_file_path)
+        duration_seconds = librosa.get_duration(path=self.audio_file_path)
         duration_hours = duration_seconds / 3600
         self.logger.info(f"Audio duration is {duration_hours:.2f} hours ({duration_seconds:.2f} seconds).")
 
@@ -256,40 +351,41 @@ class CommonSeparator:
         """
         self.logger.debug(f"Entering write_audio_pydub with stem_path: {stem_path}")
 
+        stem_source = validate_audio_source(stem_source)
         stem_source = spec_utils.normalize(wave=stem_source, max_peak=self.normalization_threshold, min_peak=self.amplification_threshold)
-
-        # Check if the numpy array is empty or contains very low values
-        if np.max(np.abs(stem_source)) < 1e-6:
-            self.logger.warning("Warning: stem_source array is near-silent or empty.")
-            return
 
         # If output_dir is specified, create it and join it with stem_path
         if self.output_dir:
-            os.makedirs(self.output_dir, exist_ok=True)
             stem_path = os.path.join(self.output_dir, stem_path)
+            try:
+                os.makedirs(self.output_dir, exist_ok=True)
+            except Exception as e:
+                raise AudioExportError(f"Failed to prepare output directory for {stem_path}: {e}", path=stem_path, backend="pydub") from e
 
         self.logger.debug(f"Audio data shape before processing: {stem_source.shape}")
         self.logger.debug(f"Data type before conversion: {stem_source.dtype}")
 
-        # Ensure the audio data is in the correct format (e.g., int16)
+        # Determine bit depth for output (use input bit depth if available, otherwise default to 16)
+        output_bit_depth = self.input_bit_depth if self.input_bit_depth is not None else 16
+        self.logger.info(f"Writing output with {output_bit_depth}-bit depth")
+
+        # For pydub, we always convert to int16 for the AudioSegment creation
+        # Then let ffmpeg handle the conversion to the target bit depth during export
         if stem_source.dtype != np.int16:
             stem_source = (stem_source * 32767).astype(np.int16)
-            self.logger.debug("Converted stem_source to int16.")
+            self.logger.debug("Converted stem_source to int16 for pydub processing.")
 
-        # Correctly interleave stereo channels
-        stem_source_interleaved = np.empty((2 * stem_source.shape[0],), dtype=np.int16)
-        stem_source_interleaved[0::2] = stem_source[:, 0]  # Left channel
-        stem_source_interleaved[1::2] = stem_source[:, 1]  # Right channel
+        channels = 1 if stem_source.ndim == 1 else stem_source.shape[1]
+        stem_source_interleaved = np.ascontiguousarray(stem_source).reshape(-1)
 
         self.logger.debug(f"Interleaved audio data shape: {stem_source_interleaved.shape}")
 
-        # Create a pydub AudioSegment
+        # Create a pydub AudioSegment (always from 16-bit data)
         try:
-            audio_segment = AudioSegment(stem_source_interleaved.tobytes(), frame_rate=self.sample_rate, sample_width=stem_source.dtype.itemsize, channels=2)
+            audio_segment = AudioSegment(stem_source_interleaved.tobytes(), frame_rate=self.sample_rate, sample_width=2, channels=channels)
             self.logger.debug("Created AudioSegment successfully.")
-        except (IOError, ValueError) as e:
-            self.logger.error(f"Specific error creating AudioSegment: {e}")
-            return
+        except Exception as e:
+            raise AudioExportError(f"Failed to create audio for {stem_path} with pydub: {e}", path=stem_path, backend="pydub") from e
 
         # Determine file format based on the file extension
         file_format = stem_path.lower().split(".")[-1]
@@ -303,12 +399,38 @@ class CommonSeparator:
         # Set the bitrate to 320k for mp3 files if output_bitrate is not specified
         bitrate = "320k" if file_format == "mp3" and self.output_bitrate is None else self.output_bitrate
 
+        target_path = stem_path
+
         # Export using the determined format
-        try:
-            audio_segment.export(stem_path, format=file_format, bitrate=bitrate)
-            self.logger.debug(f"Exported audio file successfully to {stem_path}")
-        except (IOError, ValueError) as e:
-            self.logger.error(f"Error exporting audio file: {e}")
+        with atomic_output_path(target_path, "pydub") as temp_path:
+            # Pass codec parameters to ffmpeg to enforce bit depth for lossless formats
+            export_params = {"format": file_format}
+            
+            if bitrate:
+                export_params["bitrate"] = bitrate
+            
+            # For lossless formats (WAV/FLAC), specify the codec parameters to enforce bit depth
+            if file_format in ["wav", "flac"]:
+                if output_bit_depth == 16:
+                    export_params["parameters"] = ["-sample_fmt", "s16"]
+                elif output_bit_depth == 24:
+                    export_params["parameters"] = ["-sample_fmt", "s32"]
+                    # For 24-bit, we also need to specify the bit depth explicitly
+                    if file_format == "wav":
+                        export_params["codec"] = "pcm_s24le"
+                    elif file_format == "flac":
+                        # FLAC supports 24-bit natively, no special handling needed
+                        pass
+                elif output_bit_depth == 32:
+                    export_params["parameters"] = ["-sample_fmt", "s32"]
+                    if file_format == "wav":
+                        export_params["codec"] = "pcm_s32le"
+            
+            export_handle = audio_segment.export(temp_path, **export_params)
+            close_export = getattr(export_handle, "close", None)
+            if callable(close_export):
+                close_export()
+        self.logger.debug(f"Exported audio file successfully to {target_path} with {output_bit_depth}-bit depth")
 
     def write_audio_soundfile(self, stem_path: str, stem_source):
         """
@@ -316,34 +438,58 @@ class CommonSeparator:
         """
         self.logger.debug(f"Entering write_audio_soundfile with stem_path: {stem_path}")
 
+        stem_source = validate_audio_source(stem_source)
+        stem_source = spec_utils.normalize(wave=stem_source, max_peak=self.normalization_threshold, min_peak=self.amplification_threshold)
+
+        # If output_dir is specified, create it and join it with stem_path
+        if self.output_dir:
+            stem_path = os.path.join(self.output_dir, stem_path)
+            try:
+                os.makedirs(self.output_dir, exist_ok=True)
+            except Exception as e:
+                raise AudioExportError(f"Failed to prepare output directory for {stem_path}: {e}", path=stem_path, backend="soundfile") from e
+
+        # Determine the subtype based on the input audio's bit depth
+        output_subtype = None
+        if self.input_subtype:
+            output_subtype = self.input_subtype
+            self.logger.info(f"Using input subtype for output: {output_subtype}")
+        elif self.input_bit_depth:
+            # Map bit depth to subtype
+            if self.input_bit_depth == 16:
+                output_subtype = 'PCM_16'
+            elif self.input_bit_depth == 24:
+                output_subtype = 'PCM_24'
+            elif self.input_bit_depth == 32:
+                output_subtype = 'PCM_32'
+            else:
+                output_subtype = 'PCM_16'  # Default fallback
+            self.logger.info(f"Using output subtype based on bit depth: {output_subtype}")
+        else:
+            # Default to PCM_16 if no bit depth info available
+            output_subtype = 'PCM_16'
+            self.logger.warning("No bit depth info available, defaulting to PCM_16")
+
         # Correctly interleave stereo channels if needed
-        if stem_source.shape[1] == 2:
+        if stem_source.ndim == 2 and stem_source.shape[1] == 2:
             # If the audio is already interleaved, ensure it's in the correct order
             # Check if the array is Fortran contiguous (column-major)
             if stem_source.flags["F_CONTIGUOUS"]:
                 # Convert to C contiguous (row-major)
                 stem_source = np.ascontiguousarray(stem_source)
-            # Otherwise, perform interleaving
-            else:
-                stereo_interleaved = np.empty((2 * stem_source.shape[0],), dtype=np.int16)
-                # Left channel
-                stereo_interleaved[0::2] = stem_source[:, 0]
-                # Right channel
-                stereo_interleaved[1::2] = stem_source[:, 1]
-                stem_source = stereo_interleaved
+            # No need to manually interleave for soundfile - it handles multi-channel properly
+            # Just ensure we don't have the wrong shape
 
-        self.logger.debug(f"Interleaved audio data shape: {stem_source.shape}")
+        self.logger.debug(f"Audio data shape for soundfile: {stem_source.shape}")
 
         """
         Write audio using soundfile (for formats other than M4A).
         """
-        # Save audio using soundfile
-        try:
-            # Specify the subtype to define the sample width
-            sf.write(stem_path, stem_source, self.sample_rate)
-            self.logger.debug(f"Exported audio file successfully to {stem_path}")
-        except Exception as e:
-            self.logger.error(f"Error exporting audio file: {e}")
+        target_path = stem_path
+        with atomic_output_path(target_path, "soundfile") as temp_path:
+            # Specify the subtype to match input bit depth
+            sf.write(temp_path, stem_source, self.sample_rate, subtype=output_subtype)
+        self.logger.debug(f"Exported audio file successfully to {target_path} with subtype {output_subtype}")
 
     def clear_gpu_cache(self):
         """
@@ -372,3 +518,100 @@ class CommonSeparator:
 
         self.primary_stem_output_path = None
         self.secondary_stem_output_path = None
+
+    def sanitize_filename(self, filename):
+        """
+        Cleans the filename by replacing invalid characters with underscores.
+        """
+        sanitized = re.sub(r'[<>:"/\\|?*]', '_', filename)
+        sanitized = re.sub(r'_+', '_', sanitized)
+        sanitized = sanitized.strip('_. ')
+        return sanitized
+
+    def get_stem_output_path(self, stem_name, custom_output_names):
+        """
+        Gets the output path for a stem based on the stem name and custom output names.
+        """
+        # Convert custom_output_names keys to lowercase for case-insensitive comparison
+        if custom_output_names:
+            custom_output_names_lower = {k.lower(): v for k, v in custom_output_names.items()}
+            stem_name_lower = stem_name.lower()
+            if stem_name_lower in custom_output_names_lower:
+                sanitized_custom_name = self.sanitize_filename(custom_output_names_lower[stem_name_lower])
+                return os.path.join(f"{sanitized_custom_name}.{self.output_format.lower()}")
+
+        sanitized_audio_base = self.sanitize_filename(self.audio_file_base)
+        sanitized_stem_name = self.sanitize_filename(stem_name)
+        sanitized_model_name = self.sanitize_filename(self.model_name) 
+
+        filename = f"{sanitized_audio_base}_({sanitized_stem_name})_{sanitized_model_name}.{self.output_format.lower()}"
+        return os.path.join(filename)
+    
+    def _detect_roformer_model(self):
+        """
+        Detect if the current model is a Roformer model.
+        
+        Returns:
+            bool: True if this is a Roformer model, False otherwise
+        """
+        if not self.model_data:
+            return False
+            
+        # Check for explicit Roformer flag
+        if self.model_data.get("is_roformer", False):
+            return True
+
+        # Prefer architecture-defining configuration over renameable paths.
+        from .roformer.configuration_normalizer import ConfigurationNormalizer
+
+        if ConfigurationNormalizer().detect_model_type(self.model_data) is not None:
+            return True
+            
+        # Keep filename-based compatibility without letting parent directories
+        # influence architecture routing.
+        if self.model_path and "roformer" in os.path.basename(self.model_path).lower():
+            return True
+            
+        # Check model name for Roformer indicators
+        if self.model_name and "roformer" in self.model_name.lower():
+            return True
+            
+        return False
+    
+    def _initialize_roformer_loader(self):
+        """
+        Initialize the Roformer loader for this model.
+        """
+        try:
+            from .roformer.roformer_loader import RoformerLoader
+            self.roformer_loader = RoformerLoader()
+            self.logger.debug("Initialized Roformer loader for CommonSeparator")
+        except ImportError as e:
+            self.logger.warning(f"Could not import RoformerLoader: {e}")
+            self.roformer_loader = None
+    
+    def get_roformer_loading_stats(self):
+        """
+        Get Roformer loading statistics if available.
+        
+        Returns:
+            dict: Loading statistics or empty dict if not available
+        """
+        if self.roformer_loader:
+            return self.roformer_loader.get_loading_stats()
+        return {}
+    
+    def validate_roformer_config(self, config, model_type):
+        """
+        Validate Roformer configuration if loader is available.
+        
+        Args:
+            config: Configuration dictionary to validate
+            model_type: Type of model to validate for
+            
+        Returns:
+            bool: True if valid or validation not available, False if invalid
+        """
+        if self.roformer_loader:
+            return self.roformer_loader.validate_configuration(config, model_type)
+        return True  # Assume valid if no loader available

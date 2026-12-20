@@ -2,6 +2,8 @@ import torch
 import torch.nn as nn
 from functools import partial
 
+from audio_separator.separator.uvr_lib_v5.device_utils import should_fallback_to_cpu_for_complex_ops
+
 class STFT:
     def __init__(self, n_fft, hop_length, dim_f, device):
         self.n_fft = n_fft
@@ -12,8 +14,9 @@ class STFT:
 
     def __call__(self, x):
         
-        x_is_mps = not x.device.type in ["cuda", "cpu"]
-        if x_is_mps:
+        original_device = x.device
+        should_fallback = should_fallback_to_cpu_for_complex_ops(original_device)
+        if should_fallback:
             x = x.cpu()
 
         window = self.window.to(x.device)
@@ -24,15 +27,16 @@ class STFT:
         x = x.permute([0, 3, 1, 2])
         x = x.reshape([*batch_dims, c, 2, -1, x.shape[-1]]).reshape([*batch_dims, c * 2, -1, x.shape[-1]])
 
-        if x_is_mps:
-            x = x.to(self.device)
+        if should_fallback:
+            x = x.to(original_device)
 
         return x[..., :self.dim_f, :]
 
     def inverse(self, x):
         
-        x_is_mps = not x.device.type in ["cuda", "cpu"]
-        if x_is_mps:
+        original_device = x.device
+        should_fallback = should_fallback_to_cpu_for_complex_ops(original_device)
+        if should_fallback:
             x = x.cpu()
 
         window = self.window.to(x.device)
@@ -47,14 +51,16 @@ class STFT:
         x = torch.istft(x, n_fft=self.n_fft, hop_length=self.hop_length, window=window, center=True)
         x = x.reshape([*batch_dims, 2, -1])
 
-        if x_is_mps:
-            x = x.to(self.device)
+        if should_fallback:
+            x = x.to(original_device)
 
         return x
 
 def get_norm(norm_type):
     def norm(c, norm_type):
-        if norm_type == 'BatchNorm':
+        if norm_type is None:
+            return nn.Identity()
+        elif norm_type == 'BatchNorm':
             return nn.BatchNorm2d(c)
         elif norm_type == 'InstanceNorm':
             return nn.InstanceNorm2d(c, affine=True)
@@ -152,8 +158,22 @@ class TFC_TDF_net(nn.Module):
         self.config = config
         self.device = device
 
-        norm = get_norm(norm_type=config.model.norm)
-        act = get_act(act_type=config.model.act)
+        # Defensive checks for normalization configuration
+        try:
+            norm_type = config.model.norm
+        except (AttributeError, KeyError):
+            norm_type = None
+            print("Warning: Model configuration missing 'norm' attribute, using Identity normalization")
+        
+        norm = get_norm(norm_type=norm_type)
+        
+        try:
+            act_type = config.model.act
+        except (AttributeError, KeyError):
+            act_type = 'gelu'
+            print("Warning: Model configuration missing 'act' attribute, using GELU activation")
+            
+        act = get_act(act_type=act_type)
 
         self.num_target_instruments = 1 if config.training.target_instrument else len(config.training.instruments)
         self.num_subbands = config.model.num_subbands
@@ -249,5 +269,4 @@ class TFC_TDF_net(nn.Module):
         x = self.stft.inverse(x)
 
         return x
-
 
